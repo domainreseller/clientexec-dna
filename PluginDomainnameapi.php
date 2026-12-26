@@ -6,7 +6,7 @@ require_once 'plugins/registrars/domainnameapi/api.php';
 
 class PluginDomainnameapi extends RegistrarPlugin
 {
-    const MODULE_VERSION='4.0.12';
+    public const MODULE_VERSION='4.0.12';
     public $features = [
         'nameSuggest' => false,
         'importDomains' => true,
@@ -166,10 +166,10 @@ class PluginDomainnameapi extends RegistrarPlugin
      */
     private function narrowingMayHelp($result)
     {
-        $code = (string) (isset($result['error']['Code']) ? $result['error']['Code'] : '');
+        $code = (string) ($result['error']['Code'] ?? '');
         preg_match('/(\d+)/', $code, $m);
 
-        return !in_array(isset($m[1]) ? $m[1] : '', ['401', '402', '429'], true);
+        return !in_array($m[1] ?? '', ['401', '402', '429'], true);
     }
 
     /**
@@ -182,8 +182,8 @@ class PluginDomainnameapi extends RegistrarPlugin
     private function formatApiError($result)
     {
         $error   = (is_array($result) && isset($result['error'])) ? $result['error'] : [];
-        $message = trim((string) (isset($error['Message']) ? $error['Message'] : ''));
-        $details = trim((string) (isset($error['Details']) ? $error['Details'] : ''));
+        $message = trim((string) ($error['Message'] ?? ''));
+        $details = trim((string) ($error['Details'] ?? ''));
 
         if ($details !== '' && $details !== $message) {
             $message = trim($message . "\n" . $details);
@@ -562,7 +562,7 @@ class PluginDomainnameapi extends RegistrarPlugin
         }
     }
 
-    public function doSetPrivacyWhois($params)
+    public function doSetPrivacyWhois($params): string
     {
         $userPackage = new UserPackage($params['userPackageId']);
         $domain      = $userPackage->getCustomField('Domain Name');
