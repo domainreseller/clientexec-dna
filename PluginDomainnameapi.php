@@ -678,8 +678,8 @@ class PluginDomainnameapi extends RegistrarPlugin
     /**
      * The one-year price of an operation as the plain amount Clientexec expects. The API converts
      * the list to USD, but a price it has no exchange rate for comes back in its own currency,
-     * e.g. TRY for the .tr family. Clientexec saves the amount in its default currency, so such a
-     * price is converted to that currency with the rate from Settings > Billing > Currencies.
+     * e.g. TRY for the .tr family. Clientexec saves the amount in its default currency, so a price
+     * in any other currency is converted with the rate from Settings > Billing > Currencies.
      *
      * Returns null when the price cannot be converted: importing the amount as it is would sell
      * the domain at a wrong price.
@@ -689,13 +689,20 @@ class PluginDomainnameapi extends RegistrarPlugin
         $price = isset($row['pricing'][$type][1]) ? (float) $row['pricing'][$type][1] : 0.0;
         $code  = isset($row['currencies'][$type]) ? strtoupper(trim($row['currencies'][$type])) : '';
 
-        if ($price <= 0 || $code === 'USD') {
+        if ($price <= 0 || $code === $this->defaultCurrency()) {
             return $price; // a price of 0 means the operation is not sold
         }
 
         $rate = $this->currencyRate($code);
 
         return $rate === null ? null : round($price / $rate, 2);
+    }
+
+    private function defaultCurrency()
+    {
+        $code = strtoupper(trim((string) $this->settings->get('Default Currency')));
+
+        return $code === '' ? 'USD' : $code;
     }
 
     /**
@@ -706,9 +713,6 @@ class PluginDomainnameapi extends RegistrarPlugin
     {
         if ($code === '') {
             return null;
-        }
-        if ($code === strtoupper(trim($this->settings->get('Default Currency')))) {
-            return 1.0;
         }
 
         if (!array_key_exists($code, $this->currencyRates)) {
@@ -810,6 +814,14 @@ class PluginDomainnameapi extends RegistrarPlugin
                 $tlds[$extension['tld']]['pricing']['transfer']=$price_transfer;
 
             }
+        }
+        $missing = array_keys($this->currencyRates, null, true);
+        if (!$tlds && $missing) {
+            throw new CE_Exception(sprintf(
+                'No prices were imported: they are in %1$s and your default currency is %2$s. Enable %1$s and enter the exchange rate in Settings > Billing > Currencies, then import again.',
+                implode(', ', $missing),
+                $this->defaultCurrency()
+            ));
         }
         return $tlds;
     } else {
