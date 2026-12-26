@@ -19,6 +19,8 @@ class PluginDomainnameapi extends RegistrarPlugin
      */
     private  $api;
 
+    private $currencyRates = [];
+
     public function setup()
     {
         $this->api = new DomainNameAPI_PHPLibrary(
@@ -674,29 +676,52 @@ class PluginDomainnameapi extends RegistrarPlugin
     }
 
     /**
-     * The currency the prices of a TLD are in, e.g. "USD" or "TRY". The API converts the list to
-     * USD, but a price it has no exchange rate for comes back in its own currency.
+     * The one-year price of an operation as the plain amount Clientexec expects. The API converts
+     * the list to USD, but a price it has no exchange rate for comes back in its own currency,
+     * e.g. TRY for the .tr family. Clientexec saves the amount in its default currency, so such a
+     * price is converted to that currency with the rate from Settings > Billing > Currencies.
      *
-     * Returns null when the currency is missing or the prices are in different currencies:
-     * such a TLD cannot be imported as USD.
+     * Returns null when the price cannot be converted: importing the amount as it is would sell
+     * the domain at a wrong price.
      */
-    private function priceCurrency($row)
+    private function importPrice($row, $type)
     {
-        $currency = null;
+        $price = isset($row['pricing'][$type][1]) ? (float) $row['pricing'][$type][1] : 0.0;
+        $code  = isset($row['currencies'][$type]) ? strtoupper(trim($row['currencies'][$type])) : '';
 
-        foreach (['registration', 'renew', 'transfer'] as $type) {
-            if (empty($row['pricing'][$type]) || max($row['pricing'][$type]) <= 0) {
-                continue; // a price of 0 means the operation is not sold
-            }
-
-            $code = isset($row['currencies'][$type]) ? strtoupper(trim($row['currencies'][$type])) : '';
-            if ($code === '' || ($currency !== null && $code !== $currency)) {
-                return null;
-            }
-            $currency = $code;
+        if ($price <= 0 || $code === 'USD') {
+            return $price; // a price of 0 means the operation is not sold
         }
 
-        return $currency === null ? 'USD' : $currency; // no price at all: every amount is 0
+        $rate = $this->currencyRate($code);
+
+        return $rate === null ? null : round($price / $rate, 2);
+    }
+
+    /**
+     * How many units of the currency one unit of the default currency is worth, or null when
+     * Clientexec has no usable rate for it.
+     */
+    private function currencyRate($code)
+    {
+        if ($code === '') {
+            return null;
+        }
+        if ($code === strtoupper(trim($this->settings->get('Default Currency')))) {
+            return 1.0;
+        }
+
+        if (!array_key_exists($code, $this->currencyRates)) {
+            $row  = $this->db->query('SELECT * FROM currency WHERE abrv = ?', $code)->fetch();
+            $rate = isset($row['rate']) ? (float) $row['rate'] : 0.0;
+
+            // Clientexec tells admins to enter 1 for a new currency until the real rate is known.
+            $usable = $rate > 0 && $rate != 1 && (!isset($row['enabled']) || $row['enabled']);
+
+            $this->currencyRates[$code] = $usable ? $rate : null;
+        }
+
+        return $this->currencyRates[$code];
     }
 
     /**
@@ -771,16 +796,18 @@ class PluginDomainnameapi extends RegistrarPlugin
     if ($tldlist['result'] == 'OK') {
         foreach ($tldlist['data'] as $extension) {
             $extension = $this->withTrusteeFee($extension);
-            // Clientexec takes plain amounts with no currency. A price in any other currency than
-            // USD would be imported as if it were USD, so such a TLD is left out.
-            if($extension !== null && strlen($extension['tld'])>1 && $this->priceCurrency($extension) === 'USD'){
-                $price_registration = $extension['pricing']['registration']['1'];
-                $price_renew        = $extension['pricing']['renew']['1'];
-                $price_transfer     = $extension['pricing']['transfer']['1'];
+            if($extension !== null && strlen($extension['tld'])>1){
+                $price_registration = $this->importPrice($extension, 'registration');
+                $price_renew        = $this->importPrice($extension, 'renew');
+                $price_transfer     = $this->importPrice($extension, 'transfer');
 
-                $tlds[$extension['tld']]['pricing']['register']=(float)$price_registration;
-                $tlds[$extension['tld']]['pricing']['renew']=(float)$price_renew;
-                $tlds[$extension['tld']]['pricing']['transfer']=(float)$price_transfer;
+                if ($price_registration === null || $price_renew === null || $price_transfer === null) {
+                    continue;
+                }
+
+                $tlds[$extension['tld']]['pricing']['register']=$price_registration;
+                $tlds[$extension['tld']]['pricing']['renew']=$price_renew;
+                $tlds[$extension['tld']]['pricing']['transfer']=$price_transfer;
 
             }
         }
