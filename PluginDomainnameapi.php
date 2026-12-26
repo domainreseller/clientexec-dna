@@ -6,7 +6,7 @@ require_once 'plugins/registrars/domainnameapi/api.php';
 
 class PluginDomainnameapi extends RegistrarPlugin
 {
-    public const MODULE_VERSION='4.0.12';
+    const MODULE_VERSION='4.0.12';
     public $features = [
         'nameSuggest' => false,
         'importDomains' => true,
@@ -164,10 +164,10 @@ class PluginDomainnameapi extends RegistrarPlugin
      */
     private function narrowingMayHelp($result)
     {
-        $code = (string) ($result['error']['Code'] ?? '');
+        $code = (string) (isset($result['error']['Code']) ? $result['error']['Code'] : '');
         preg_match('/(\d+)/', $code, $m);
 
-        return !in_array($m[1] ?? '', ['401', '402', '429'], true);
+        return !in_array(isset($m[1]) ? $m[1] : '', ['401', '402', '429'], true);
     }
 
     /**
@@ -180,8 +180,8 @@ class PluginDomainnameapi extends RegistrarPlugin
     private function formatApiError($result)
     {
         $error   = (is_array($result) && isset($result['error'])) ? $result['error'] : [];
-        $message = trim((string) ($error['Message'] ?? ''));
-        $details = trim((string) ($error['Details'] ?? ''));
+        $message = trim((string) (isset($error['Message']) ? $error['Message'] : ''));
+        $details = trim((string) (isset($error['Details']) ? $error['Details'] : ''));
 
         if ($details !== '' && $details !== $message) {
             $message = trim($message . "\n" . $details);
@@ -237,7 +237,8 @@ class PluginDomainnameapi extends RegistrarPlugin
     public function initiateTransfer($params)
     {
         $this->setup();
-        $result = $this->api->Transfer($params['sld'] . '.' . $params['tld'], $params['eppCode']);
+        // A transfer is always sold for one year; the library requires the period.
+        $result = $this->api->Transfer($params['sld'] . '.' . $params['tld'], $params['eppCode'], 1, [], $this->trusteeRequired($params['tld']));
         $this->logCall($result);
         if ($result['result'] == 'OK') {
         } else {
@@ -290,7 +291,9 @@ class PluginDomainnameapi extends RegistrarPlugin
             ],
             $nameServers,
             true,
-            $privacy
+            $privacy,
+            [],
+            $this->trusteeRequired($params['tld'])
         );
 
         $this->logCall();
@@ -557,7 +560,7 @@ class PluginDomainnameapi extends RegistrarPlugin
         }
     }
 
-    public function doSetPrivacyWhois($params): string
+    public function doSetPrivacyWhois($params)
     {
         $userPackage = new UserPackage($params['userPackageId']);
         $domain      = $userPackage->getCustomField('Domain Name');
@@ -670,6 +673,91 @@ class PluginDomainnameapi extends RegistrarPlugin
         }
     }
 
+    /**
+     * The currency the prices of a TLD are in, e.g. "USD" or "TRY". The API converts the list to
+     * USD, but a price it has no exchange rate for comes back in its own currency.
+     *
+     * Returns null when the currency is missing or the prices are in different currencies:
+     * such a TLD cannot be imported as USD.
+     */
+    private function priceCurrency($row)
+    {
+        $currency = null;
+
+        foreach (['registration', 'renew', 'transfer'] as $type) {
+            if (empty($row['pricing'][$type]) || max($row['pricing'][$type]) <= 0) {
+                continue; // a price of 0 means the operation is not sold
+            }
+
+            $code = isset($row['currencies'][$type]) ? strtoupper(trim($row['currencies'][$type])) : '';
+            if ($code === '' || ($currency !== null && $code !== $currency)) {
+                return null;
+            }
+            $currency = $code;
+        }
+
+        return $currency === null ? 'USD' : $currency; // no price at all: every amount is 0
+    }
+
+    /**
+     * Whether the TLD can only be sold with the trustee service (currently .ru and .su). The API
+     * refuses a registration or transfer on these TLDs without it, and refuses a transfer with it
+     * on any other. When the TLD list cannot be read, false is returned and the API decides.
+     */
+    private function trusteeRequired($tld)
+    {
+        $tld      = strtolower(trim($tld, ' .'));
+        $response = $this->api->GetTldList(1000);
+
+        foreach (isset($response['data']) ? $response['data'] : [] as $row) {
+            if (!empty($row['trusteerequired']) && strtolower(trim($row['tld'], ' .')) === $tld) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Adds the trustee fee to the registration, renewal and transfer prices of a TLD that can
+     * only be sold with the trustee service (currently .ru and .su). The API charges the fee on
+     * top of those prices, and Clientexec has no separate price for it. Any other TLD, including
+     * those where the service is optional, comes back unchanged.
+     *
+     * Returns null when the fee is missing or in another currency than the price: importing the
+     * price without it would sell the domain at a loss.
+     */
+    private function withTrusteeFee($row)
+    {
+        if (empty($row['trusteerequired'])) {
+            return $row;
+        }
+
+        $fees = isset($row['pricing']['trustee']) ? $row['pricing']['trustee'] : [];
+        if (!$fees) {
+            return null;
+        }
+
+        foreach (['registration', 'renew', 'transfer'] as $type) {
+            foreach (isset($row['pricing'][$type]) ? $row['pricing'][$type] : [] as $period => $price) {
+                if ($price <= 0) {
+                    continue; // a price of 0 means the operation is not sold
+                }
+                if ((isset($row['currencies'][$type]) ? $row['currencies'][$type] : '') !== (isset($row['currencies']['trustee']) ? $row['currencies']['trustee'] : '')) {
+                    return null;
+                }
+
+                // For a term that is not listed the API multiplies the shortest term's fee.
+                // The list is sorted by term, so that is the first one.
+                $fee = isset($fees[$period]) ? $fees[$period] : reset($fees) * $period;
+
+                $row['pricing'][$type][$period] = number_format($price + $fee, 4, '.', '');
+            }
+        }
+
+        return $row;
+    }
+
    public function getTLDsAndPrices($params)
 {
     $this->setup();
@@ -682,11 +770,13 @@ class PluginDomainnameapi extends RegistrarPlugin
     $tlds = [];
     if ($tldlist['result'] == 'OK') {
         foreach ($tldlist['data'] as $extension) {
-            if(strlen($extension['tld'])>1){
+            $extension = $this->withTrusteeFee($extension);
+            // Clientexec takes plain amounts with no currency. A price in any other currency than
+            // USD would be imported as if it were USD, so such a TLD is left out.
+            if($extension !== null && strlen($extension['tld'])>1 && $this->priceCurrency($extension) === 'USD'){
                 $price_registration = $extension['pricing']['registration']['1'];
                 $price_renew        = $extension['pricing']['renew']['1'];
                 $price_transfer     = $extension['pricing']['transfer']['1'];
-                $current_currency   = $extension['currencies']['registration'];
 
                 $tlds[$extension['tld']]['pricing']['register']=(float)$price_registration;
                 $tlds[$extension['tld']]['pricing']['renew']=(float)$price_renew;
