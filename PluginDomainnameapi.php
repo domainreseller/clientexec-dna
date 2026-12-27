@@ -6,7 +6,7 @@ require_once 'plugins/registrars/domainnameapi/api.php';
 
 class PluginDomainnameapi extends RegistrarPlugin
 {
-    public const MODULE_VERSION='4.0.12';
+    public const MODULE_VERSION='4.0.15';
     public $features = [
         'nameSuggest' => false,
         'importDomains' => true,
@@ -18,6 +18,8 @@ class PluginDomainnameapi extends RegistrarPlugin
      * @var DomainNameAPI_PHPLibrary
      */
     private  $api;
+
+    private $currencyRates = [];
 
     public function setup()
     {
@@ -237,7 +239,8 @@ class PluginDomainnameapi extends RegistrarPlugin
     public function initiateTransfer($params)
     {
         $this->setup();
-        $result = $this->api->Transfer($params['sld'] . '.' . $params['tld'], $params['eppCode']);
+        // A transfer is always sold for one year; the library requires the period.
+        $result = $this->api->Transfer($params['sld'] . '.' . $params['tld'], $params['eppCode'], 1, [], $this->trusteeRequired($params['tld']));
         $this->logCall($result);
         if ($result['result'] == 'OK') {
         } else {
@@ -290,7 +293,9 @@ class PluginDomainnameapi extends RegistrarPlugin
             ],
             $nameServers,
             true,
-            $privacy
+            $privacy,
+            [],
+            $this->trusteeRequired($params['tld'])
         );
 
         $this->logCall();
@@ -670,6 +675,118 @@ class PluginDomainnameapi extends RegistrarPlugin
         }
     }
 
+    /**
+     * The one-year price of an operation as the plain amount Clientexec expects. The API converts
+     * the list to USD, but a price it has no exchange rate for comes back in its own currency,
+     * e.g. TRY for the .tr family. Clientexec saves the amount in its default currency, so a price
+     * in any other currency is converted with the rate from Settings > Billing > Currencies.
+     *
+     * Returns null when the price cannot be converted: importing the amount as it is would sell
+     * the domain at a wrong price.
+     */
+    private function importPrice($row, $type)
+    {
+        $price = isset($row['pricing'][$type][1]) ? (float) $row['pricing'][$type][1] : 0.0;
+        $code  = isset($row['currencies'][$type]) ? strtoupper(trim($row['currencies'][$type])) : '';
+
+        if ($price <= 0 || $code === $this->defaultCurrency()) {
+            return $price; // a price of 0 means the operation is not sold
+        }
+
+        $rate = $this->currencyRate($code);
+
+        return $rate === null ? null : round($price / $rate, 2);
+    }
+
+    private function defaultCurrency()
+    {
+        $code = strtoupper(trim((string) $this->settings->get('Default Currency')));
+
+        return $code === '' ? 'USD' : $code;
+    }
+
+    /**
+     * How many units of the currency one unit of the default currency is worth, or null when
+     * Clientexec has no usable rate for it.
+     */
+    private function currencyRate($code)
+    {
+        if ($code === '') {
+            return null;
+        }
+
+        if (!array_key_exists($code, $this->currencyRates)) {
+            $row  = $this->db->query('SELECT * FROM currency WHERE abrv = ?', $code)->fetch();
+            $rate = isset($row['rate']) ? (float) $row['rate'] : 0.0;
+
+            // Clientexec tells admins to enter 1 for a new currency until the real rate is known.
+            $usable = $rate > 0 && $rate != 1 && (!isset($row['enabled']) || $row['enabled']);
+
+            $this->currencyRates[$code] = $usable ? $rate : null;
+        }
+
+        return $this->currencyRates[$code];
+    }
+
+    /**
+     * Whether the TLD can only be sold with the trustee service (currently .ru and .su). The API
+     * refuses a registration or transfer on these TLDs without it, and refuses a transfer with it
+     * on any other. When the TLD list cannot be read, false is returned and the API decides.
+     */
+    private function trusteeRequired($tld)
+    {
+        $tld      = strtolower(trim($tld, ' .'));
+        $response = $this->api->GetTldList(1000);
+
+        foreach (isset($response['data']) ? $response['data'] : [] as $row) {
+            if (!empty($row['trusteerequired']) && strtolower(trim($row['tld'], ' .')) === $tld) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Adds the trustee fee to the registration, renewal and transfer prices of a TLD that can
+     * only be sold with the trustee service (currently .ru and .su). The API charges the fee on
+     * top of those prices, and Clientexec has no separate price for it. Any other TLD, including
+     * those where the service is optional, comes back unchanged.
+     *
+     * Returns null when the fee is missing or in another currency than the price: importing the
+     * price without it would sell the domain at a loss.
+     */
+    private function withTrusteeFee($row)
+    {
+        if (empty($row['trusteerequired'])) {
+            return $row;
+        }
+
+        $fees = isset($row['pricing']['trustee']) ? $row['pricing']['trustee'] : [];
+        if (!$fees) {
+            return null;
+        }
+
+        foreach (['registration', 'renew', 'transfer'] as $type) {
+            foreach (isset($row['pricing'][$type]) ? $row['pricing'][$type] : [] as $period => $price) {
+                if ($price <= 0) {
+                    continue; // a price of 0 means the operation is not sold
+                }
+                if ((isset($row['currencies'][$type]) ? $row['currencies'][$type] : '') !== (isset($row['currencies']['trustee']) ? $row['currencies']['trustee'] : '')) {
+                    return null;
+                }
+
+                // For a term that is not listed the API multiplies the shortest term's fee.
+                // The list is sorted by term, so that is the first one.
+                $fee = isset($fees[$period]) ? $fees[$period] : reset($fees) * $period;
+
+                $row['pricing'][$type][$period] = number_format($price + $fee, 4, '.', '');
+            }
+        }
+
+        return $row;
+    }
+
    public function getTLDsAndPrices($params)
 {
     $this->setup();
@@ -682,17 +799,29 @@ class PluginDomainnameapi extends RegistrarPlugin
     $tlds = [];
     if ($tldlist['result'] == 'OK') {
         foreach ($tldlist['data'] as $extension) {
-            if(strlen($extension['tld'])>1){
-                $price_registration = $extension['pricing']['registration']['1'];
-                $price_renew        = $extension['pricing']['renew']['1'];
-                $price_transfer     = $extension['pricing']['transfer']['1'];
-                $current_currency   = $extension['currencies']['registration'];
+            $extension = $this->withTrusteeFee($extension);
+            if($extension !== null && strlen($extension['tld'])>1){
+                $price_registration = $this->importPrice($extension, 'registration');
+                $price_renew        = $this->importPrice($extension, 'renew');
+                $price_transfer     = $this->importPrice($extension, 'transfer');
 
-                $tlds[$extension['tld']]['pricing']['register']=(float)$price_registration;
-                $tlds[$extension['tld']]['pricing']['renew']=(float)$price_renew;
-                $tlds[$extension['tld']]['pricing']['transfer']=(float)$price_transfer;
+                if ($price_registration === null || $price_renew === null || $price_transfer === null) {
+                    continue;
+                }
+
+                $tlds[$extension['tld']]['pricing']['register']=$price_registration;
+                $tlds[$extension['tld']]['pricing']['renew']=$price_renew;
+                $tlds[$extension['tld']]['pricing']['transfer']=$price_transfer;
 
             }
+        }
+        $missing = array_keys($this->currencyRates, null, true);
+        if (!$tlds && $missing) {
+            throw new CE_Exception(sprintf(
+                'No prices were imported: they are in %1$s and your default currency is %2$s. Enable %1$s and enter the exchange rate in Settings > Billing > Currencies, then import again.',
+                implode(', ', $missing),
+                $this->defaultCurrency()
+            ));
         }
         return $tlds;
     } else {
